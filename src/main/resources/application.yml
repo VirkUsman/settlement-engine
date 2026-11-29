@@ -1,0 +1,26 @@
+spring:
+  application:
+    name: settlement-engine
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/settlement}
+    username: ${DB_USER:settlement}
+    password: ${DB_PASSWORD:settlement}
+    hikari:
+      maximum-pool-size: ${DB_POOL_SIZE:20}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: none
+  flyway:
+    enabled: true
+  mvc:
+    problemdetails:
+      enabled: true
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+settlement:
+  retry:
+    max-attempts: ${RETRY_MAX_ATTEMPTS:200}
