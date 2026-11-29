@@ -97,6 +97,18 @@ What the integration tests cover:
 
 Last run on this machine: 33 of 33 passed.
 
+## Review findings
+
+| What | Why it mattered | Fix | Test |
+|---|---|---|---|
+| A JSON amount of `10.5` was accepted and truncated to 10; `"10"` as a string was accepted too | Amounts are integer minor units. A client that sent a decimal moved a different amount than it asked for and got a 201 | `accept-float-as-int: false` and `allow-coercion-of-scalars: false` in `application.yml`, so both are a 400 | `MoneyInputIT` (failed with 201 before) |
+| The idempotency path assumed READ COMMITTED without setting it | The loser of a same-key race reads the winner's row in a new statement, which only sees it under READ COMMITTED. With the pool defaulting to REPEATABLE READ the losers failed with `could not serialize access due to concurrent update` instead of replaying | Every service transaction is explicitly READ COMMITTED | `RepeatableReadDefaultIT` sets the connections to REPEATABLE READ and races 16 requests on one key (failed before) |
+| Only `@Version` conflicts were retried | A deadlock (40P01) or serialization failure (40001) went back to the client as a 500 although rerunning the transaction is the right answer | The retry loop now catches Spring's `ConcurrencyFailureException`, the parent of optimistic, deadlock and serialization failures | covered by the test above, which raises 40001 when the isolation is not pinned |
+
+Checked and found correct, with a test added where there was none: twelve concurrent reversals of one entry with different keys produce exactly one reversal and eleven `ALREADY_REVERSED` (`ReversalRaceIT`), because `reversal_of` is unique and the insert waits on that index. Debits equal credits through the deferred constraint trigger; balances are `bigint` minor units with `Math.addExact`; a batch settles in one entry inside one transaction with the batch row locked, so it lands whole or not at all.
+
+All 38 tests pass with `mvn verify` (unit tests, the integration tests on Postgres 16 through Testcontainers, and the benchmark class in its short form).
+
 ## Benchmark
 
 Measured on an Apple Silicon Mac (10 cores) with Postgres 16 in a Docker container inside a Colima VM (4 vCPU, 6 GB), default Postgres settings with `fsync` on, Hikari pool of 40, 1,001 accounts. Each cell is 3 seconds of warmup then 10 seconds measured. It calls the service layer directly, so HTTP and JSON are not in the numbers. In the `spread` scenario each transfer picks two random accounts; in `hot` every transfer pays into the same single account.
@@ -105,21 +117,23 @@ Measured on an Apple Silicon Mac (10 cores) with Postgres 16 in a Docker contain
 mvn test -Dtest=TransferBenchmark -Dbench=true -Dsurefire.failIfNoSpecifiedTests=false
 ```
 
+Rerun after the review fixes below (same command and machine):
+
 | scenario | threads | transfers/s | optimistic retries/s | p50 ms | p99 ms | gave up |
 |---|---|---|---|---|---|---|
-| spread | 1 | 236 | 0 | 4.0 | 8.4 | 0 |
-| spread | 8 | 1544 | 38 | 4.7 | 12.3 | 0 |
-| spread | 32 | 2253 | 218 | 12.8 | 41.2 | 0 |
-| hot | 1 | 268 | 0 | 3.3 | 9.0 | 0 |
-| hot | 8 | 271 | 518 | 3.6 | 415.8 | 0 |
-| hot | 32 | 173 | 1495 | 73.1 | 1200.7 | 0 |
+| spread | 1 | 243 | 0 | 4.0 | 5.5 | 0 |
+| spread | 8 | 1794 | 39 | 4.3 | 10.2 | 0 |
+| spread | 32 | 3783 | 341 | 7.6 | 21.1 | 0 |
+| hot | 1 | 291 | 0 | 3.4 | 4.5 | 0 |
+| hot | 8 | 273 | 585 | 4.0 | 276.0 | 0 |
+| hot | 32 | 215 | 1753 | 69.5 | 893.7 | 0 |
 
-One run per cell, so treat the numbers as indicative and expect noise of several percent. The Postgres container shares the machine with the benchmark client, and a transfer is a commit with `fsync`, which sets the single-thread ceiling (about 4 ms per transfer here).
+The first run, before the fixes, gave 236, 1,544 and 2,253 transfers/s for spread and 268, 271 and 173 for hot. The fixes do not touch the hot path beyond setting the isolation level per transaction, so I read the higher spread numbers at 32 threads as run to run noise on a shared laptop, not as a speed-up. One run per cell, so treat the numbers as indicative. The Postgres container shares the machine with the benchmark client, and a transfer is a commit with `fsync`, which sets the single-thread ceiling (about 4 ms per transfer here).
 
 How to read it:
 
-- Spread accounts scale with threads (236 to 2,253 transfers/s, about 9.5x for 32 threads) until the 4 vCPUs of the database VM and the commit rate bound it. At 32 threads there is about one retry per ten transfers, because two writers rarely pick the same account.
-- A hot account does not scale. 8 threads match 1 thread, and 32 threads are slower than 1 (173 against 268 transfers/s), with roughly 1,500 retries per second and a p99 above a second. This is the cost of optimistic locking on one row, as described under trade-offs. The benchmark does not re-check balances; correctness is covered by the integration tests above. The `gave up` column counts transfers that exhausted 200 attempts.
+- Spread accounts scale with threads (243 to 3,783 transfers/s in the rerun, 236 to 2,253 in the first run) until the 4 vCPUs of the database VM and the commit rate bound it. At 32 threads there is about one retry per ten transfers, because two writers rarely pick the same account.
+- A hot account does not scale. 8 threads match 1 thread, and 32 threads are slower than 1 (215 against 291 transfers/s in the rerun), with roughly 1,750 retries per second and a p99 above a second. This is the cost of optimistic locking on one row, as described under trade-offs. The benchmark does not re-check balances; correctness is covered by the integration tests above. The `gave up` column counts transfers that exhausted 200 attempts.
 
 ## License
 
