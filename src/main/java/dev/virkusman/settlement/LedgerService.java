@@ -100,11 +100,12 @@ public class LedgerService {
         EntryRules.validate(cmd.lines());
         String hash = EntryRules.fingerprint(cmd.description(), cmd.reversalOf(), cmd.lines());
         UUID entryId = UUID.randomUUID();
-        int inserted = jdbc.update("""
+        List<Timestamp> created = jdbc.query("""
                 INSERT INTO journal_entries (id, idempotency_key, request_hash, description, reversal_of)
-                VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
+                VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING created_at""",
+                (rs, i) -> rs.getTimestamp(1),
                 entryId, cmd.key(), hash, cmd.description() == null ? "" : cmd.description(), cmd.reversalOf());
-        if (inserted == 0) {
+        if (created.isEmpty()) {
             return replay(cmd, hash);
         }
 
@@ -137,7 +138,7 @@ public class LedgerService {
         jdbc.batchUpdate("INSERT INTO postings (entry_id, account_id, side, amount, line_no) VALUES (?, ?, ?, ?, ?)", rows);
         // Flush inside the transaction so a stale @Version surfaces here, where the retry loop catches it.
         accounts.flush();
-        return new PostResult(new EntryView(entryId, cmd.key(), cmd.description(), cmd.reversalOf(), null, cmd.lines()), false);
+        return new PostResult(new EntryView(entryId, cmd.key(), cmd.description(), cmd.reversalOf(), created.get(0).toInstant(), cmd.lines()), false);
     }
 
     private PostResult replay(PostCommand cmd, String hash) {
