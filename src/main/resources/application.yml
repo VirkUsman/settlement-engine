@@ -13,6 +13,12 @@ spring:
       ddl-auto: none
   flyway:
     enabled: true
+  # Amounts are integer minor units. Jackson would otherwise turn 10.5 into 10 and "10" into 10.
+  jackson:
+    deserialization:
+      accept-float-as-int: false
+    mapper:
+      allow-coercion-of-scalars: false
   mvc:
     problemdetails:
       enabled: true
